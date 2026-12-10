@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import json
+import unicodedata
 import httpx
 from mcp.server.fastmcp import FastMCP
 
@@ -120,17 +121,21 @@ def send_sms(to: list[str], message: str, sender: str, delay: str = "") -> str:
     """Envoie un SMS à un ou plusieurs destinataires via SMS Vert Pro.
 
     Les numéros doivent être au format international sans le '+'
-    (ex: 33612345678 pour la France). Le message est limité à 160 caractères
-    pour 1 SMS (ou 306 pour 2 SMS concaténés).
-    IMPORTANT : si le compte est en route marketing, l'expéditeur doit ajouter
-    la mention 'STOP 36173' à la fin du message (obligation légale).
-    Cette mention n'est PAS ajoutée automatiquement par l'API.
+    (ex: 33612345678 pour la France). Un SMS fait 160 caractères ; au-delà,
+    le message part en plusieurs SMS de 153 caractères, chacun facturé
+    (count_sms_parts donne le nombre exact). Avant un envoi à plus de 10
+    numéros, montrer à l'utilisateur le texte, le nombre de destinataires et
+    le coût, puis attendre son accord.
+    IMPORTANT : un SMS commercial doit porter la mention 'STOP 36173' à la fin
+    du message (obligation légale) ; sur la route marketing, elle est ajoutée
+    si elle manque, mieux vaut l'écrire pour compter juste.
 
     Args:
         to: Liste des numéros destinataires (ex: ["33612345678"])
         message: Le contenu du SMS à envoyer
         sender: Nom de l'expéditeur affiché (11 car. max, alphanumérique)
-        delay: Envoi différé optionnel, format 'YYYY-MM-DD HH:MM'
+        delay: Envoi différé optionnel, format 'YYYY-MM-DD HH:MM'. Un envoi
+            programmé reste annulable par cancel_sms jusqu'à l'heure prévue.
     """
     if not to:
         return "Erreur : aucun destinataire fourni."
@@ -285,7 +290,11 @@ def cancel_sms(campaign_id: str, sms_id: str = "") -> str:
 
 @mcp.tool()
 def generate_otp(to: str, sender: str) -> str:
-    """Génère et envoie un code OTP par SMS pour l'authentification 2FA.
+    """Génère un code à 6 chiffres et l'envoie par SMS (authentification 2FA).
+
+    Le code est valable 5 minutes ; un seul code en cours par numéro (sinon
+    OTP_ALREADY_EXIST). L'envoi est décompté comme un SMS. Étape suivante :
+    demander le code reçu à l'utilisateur, puis appeler verify_otp.
 
     Args:
         to: Numéro du destinataire au format international (ex: '33612345678')
@@ -299,7 +308,8 @@ def generate_otp(to: str, sender: str) -> str:
 
     result = call_api({"request": "generate_otp", "gsm": to, "sender": sender})
 
-    if result.get("status") == "OTP_SENT":
+    # Réponse de l'API : status OK et result OTP_SENT
+    if result.get("status") == "OK" and result.get("result") == "OTP_SENT":
         return (
             f"Code OTP envoyé par SMS au {to}. "
             "Demandez à l'utilisateur de saisir le code reçu."
@@ -309,7 +319,12 @@ def generate_otp(to: str, sender: str) -> str:
 
 @mcp.tool()
 def verify_otp(to: str, code: str) -> str:
-    """Vérifie un code OTP saisi par l'utilisateur.
+    """Vérifie le code OTP saisi par l'utilisateur.
+
+    Résultats : OTP_TRUE (code bon, utilisateur authentifié), OTP_FALSE (code
+    faux ou expiré, avec le nombre d'essais restants), OTP_VERIFIED (code déjà
+    validé auparavant : ne pas l'accepter une seconde fois). Le code est annulé
+    après 5 essais faux ; rappeler alors generate_otp. Aucun crédit consommé.
 
     Args:
         to: Numéro du destinataire utilisé lors de la génération
@@ -326,61 +341,122 @@ def verify_otp(to: str, code: str) -> str:
 
     result = call_api({"request": "verify_otp", "gsm": to, "code": code})
 
+    # Réponses de l'API : status OK + result OTP_TRUE (bon code) ou OTP_VERIFIED
+    # (code déjà utilisé), status OTP_FALSE (code faux ou expiré, avec
+    # remaining_attempts tant que le code est en cours)
     status = result.get("status", "")
-    if status in ("OK", "OTP_TRUE"):
+    verdict = result.get("result", "")
+    if status == "OK" and verdict == "OTP_TRUE":
         return "Code OTP valide. Identité confirmée."
-    if status == "OTP_VERIFIED":
-        return f"Ce code OTP a déjà été vérifié le {result.get('verified_at', '?')}."
-    return f"Code OTP invalide ou expiré. Statut : {status}"
+    if status == "OK" and verdict == "OTP_VERIFIED":
+        return (
+            f"Code OTP REFUSÉ : ce code a déjà été validé le "
+            f"{result.get('verified_at', '?')} et ne peut pas resservir. "
+            "Rappeler generate_otp pour en envoyer un nouveau."
+        )
+    if status == "OTP_FALSE":
+        remaining = result.get("remaining_attempts")
+        if isinstance(remaining, int):
+            if remaining > 0:
+                return f"Code OTP invalide. Essais restants : {remaining}."
+            return (
+                "Code OTP invalide. Plus aucun essai : le code est annulé, "
+                "rappeler generate_otp pour en envoyer un nouveau."
+            )
+        return "Code OTP invalide ou expiré."
+    return f"Erreur OTP : {status or 'Inconnu'}"
 
 
-# ─── GSM-7 charset (RFC complet) ─────────────────────────────────
+# ─── Texte et comptage comme l'API SMS Vert Pro V2 ──────────────
+# L'API convertit les caractères hors alphabet SMS avant l'envoi (accents, €,
+# œ, ponctuation typographique) et ne refuse que les émojis. Ces fonctions
+# reprennent sa conversion et son comptage pour annoncer le nombre de SMS.
 
-_GSM7_CHARS = frozenset(
-    "@£$¥èéùìòÇ\nØø\rÅå"
-    "Δ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ"
-    " !\"#¤%&'()*+,-./"
-    "0123456789:;<=>?"
-    "¡ABCDEFGHIJKLMNO"
-    "PQRSTUVWXYZÄÖÑÜ§"
-    "¿abcdefghijklmno"
-    "pqrstuvwxyzäöñüà"
-    "\f^{}\\[~]|€"
+# Plages d'émojis (points de code)
+_EMOJI_PLAGES = (
+    (0x1F600, 0x1F64F), (0x1F300, 0x1F5FF), (0x1F680, 0x1F6FF), (0x1F700, 0x1F77F),
+    (0x1F780, 0x1F7FF), (0x2600, 0x26FF), (0x2700, 0x27BF), (0x1F900, 0x1F9FF),
+    (0x1FA70, 0x1FAFF), (0x1F1E6, 0x1F1FF),
 )
 
+# Ponctuation typographique ramenée à des caractères simples (points de code)
+_PONCTUATION = {
+    chr(0x2018): "'", chr(0x2019): "'", chr(0x201A): "'", chr(0x201B): "'",
+    chr(0x201C): '"', chr(0x201D): '"', chr(0x201E): '"', chr(0x201F): '"',
+    chr(0x2013): "-", chr(0x2014): "-", chr(0x2015): "-", chr(0x2026): "...",
+    chr(0x00A0): " ", chr(0x00AB): "<<", chr(0x00BB): ">>", chr(0x00BD): " 1/2 ",
+    chr(0x00BC): " 1/4 ", chr(0x00BE): " 3/4 ",
+}
 
-# Extension chars: each one costs 2 units (escape \x1B + the char).
-_GSM7_EXT = frozenset("\f^{}\\[~]|€")
+_REMPLACEMENTS = {
+    "Â": "A", "Ã": "A", "Å": "A", "Ç": "C", "Ê": "E", "Ë": "E", "Ì": "I", "Í": "I",
+    "Î": "I", "Ï": "I", "Ò": "O", "Ó": "O", "Ô": "O", "Õ": "O", "Ù": "U", "Ú": "U",
+    "Û": "U", "Ý": "Y", "â": "a", "ã": "a", "ç": "c", "ê": "e", "ë": "e", "ì": "i",
+    "í": "i", "î": "i", "ï": "i", "ð": "o", "ò": "o", "ó": "o", "ô": "o", "õ": "o",
+    "ù": "u", "ú": "u", "û": "u", "ý": "y", "ÿ": "y", "€": "E", "¨": " ", "^": " ",
+    "~": " ", "œ": "oe", "Œ": "OE",
+}
+
+_ALPHABET_SMS = frozenset(
+    "@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?"
+    "¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà\f{}\\[]|"
+)
+
+_DOUBLES = frozenset("{}\\[]|")
 
 
-def _is_gsm7(message: str) -> bool:
-    return all(c in _GSM7_CHARS for c in message)
+def _contains_emoji(message: str) -> bool:
+    return any(debut <= ord(c) <= fin for c in message for debut, fin in _EMOJI_PLAGES)
 
 
-def _gsm7_length(message: str) -> int:
-    """Effective billable GSM-7 length: extension chars count as 2."""
-    return sum(2 if c in _GSM7_EXT else 1 for c in message)
+def _sent_text(message: str) -> str:
+    """Texte tel que l'API l'enverra (translittération des autres caractères
+    proche de celle de l'API, qui passe par iconv)."""
+    texte = "".join(_PONCTUATION.get(c, c) for c in message)
+    texte = "".join(_REMPLACEMENTS.get(c, c) for c in texte)
+    sortie = []
+    for c in texte:
+        if c in _ALPHABET_SMS:
+            sortie.append(c)
+            continue
+        ascii_ = unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode("ascii")
+        sortie.append(re.sub(r"['`~^\"]", "", ascii_))
+    return "".join(sortie)
 
 
-def _count_sms_parts(message: str) -> int:
-    length = _gsm7_length(message)
-    if length <= 160:
+def _positions(texte: str) -> list[int]:
+    """{ } [ ] | \\ comptent 2 et ne se coupent jamais entre deux parties."""
+    texte = texte.replace("\r\n", "\n").replace("\r", "\n")
+    return [2 if c in _DOUBLES else 1 for c in texte]
+
+
+def _count_sms_parts(texte: str) -> int:
+    positions = _positions(texte)
+    total = sum(positions)
+    if total == 0:
+        return 0
+    if total <= 160:
         return 1
-    return -(-length // 153)  # ceil division
+    parts, part = 1, 0
+    for p in positions:
+        if part + p > 153:
+            parts += 1
+            part = 0
+        part += p
+    return parts
 
 
 @mcp.tool()
 def count_sms_parts(message: str) -> str:
     """Calcule localement combien de SMS (parts) un message va consommer.
 
-    100% local, n'envoie rien, ne consomme aucun crédit. Permet à l'agent IA
-    d'estimer le coût d'une campagne avant d'appeler send_sms : 1 SMS = 160
-    caractères GSM-7 (153 si concaténé en plusieurs parts).
-
-    Par défaut, SMS Vert Pro envoie uniquement en GSM-7. Si le message contient
-    des emojis ou des caractères non-GSM (â, ê, î, ô, û, ç minuscule, ï, ë...),
-    il sera REJETÉ par l'API au moment de l'envoi (status EMOJI_NOT_ALLOWED).
-    Le support Unicode est activable sur demande auprès du support SMS Vert Pro.
+    Le calcul porte sur le texte tel que l'API l'enverra. N'envoie rien, ne
+    consomme aucun crédit. 1 SMS = 160 caractères (153 par partie au-delà) ;
+    { } [ ] | \\ comptent double. Les caractères hors alphabet SMS sont
+    convertis à l'envoi (â ê î ô û ç ë ï perdent leur accent, € devient E,
+    œ devient oe) : le texte converti est renvoyé. Seuls les émojis sont
+    refusés (EMOJI_NOT_ALLOWED), sauf option activée sur demande auprès du
+    support SMS Vert Pro.
 
     Args:
         message: Texte du SMS à analyser
@@ -390,36 +466,41 @@ def count_sms_parts(message: str) -> str:
 
     chars = len(message)
 
-    if not _is_gsm7(message):
+    if _contains_emoji(message):
         return (
-            f"REJET PRÉVU : le message contient des caractères non-GSM-7. "
-            f"SMS Vert Pro rejettera l'envoi avec le code 'EMOJI_NOT_ALLOWED'.\n\n"
-            f"Caractères : {chars}\n\n"
-            f"Caractères incompatibles à retirer ou remplacer : emojis, "
-            f"accents circonflexes (â ê î ô û), ç minuscule (utiliser 'c'), "
-            f"ï, ë, ÿ. Les accents GSM-7 acceptés sont : é è à ù É Ç (majuscule).\n\n"
-            f"Reprendre la rédaction sans ces caractères, puis rappeler "
-            f"count_sms_parts pour estimer le coût final. "
-            f"(Le support Unicode est activable sur demande auprès du support SMS Vert Pro.)"
+            "REFUS PRÉVU : le message contient des émojis. SMS Vert Pro les "
+            "refuse par défaut (code 'EMOJI_NOT_ALLOWED').\n\n"
+            f"Caractères tapés : {chars}\n\n"
+            "Retirer les émojis puis rappeler count_sms_parts. L'option émojis "
+            "est activable sur demande auprès du support SMS Vert Pro."
         )
 
-    billing_length = _gsm7_length(message)
-    parts = _count_sms_parts(message)
-    per_part = 160 if parts == 1 else 153
-    extra_count = billing_length - chars
-    ext_note = (
-        f"\nLongueur facturée : {billing_length} unités GSM-7 "
-        f"(présence de {extra_count} caractère(s) d'extension comme € {{ }} [ ] | ~ ^ \\ qui comptent 2)"
-        if extra_count > 0
-        else ""
-    )
+    sent = _sent_text(message)
+    if not sent.strip():
+        return (
+            "ENVOI IMPOSSIBLE : aucun caractère de ce message n'existe dans "
+            "l'alphabet SMS. Ils seraient supprimés à l'envoi et le SMS serait "
+            "vide. Réécrire le message en caractères latins."
+        )
+
+    billing_length = sum(_positions(sent))
+    parts = _count_sms_parts(sent)
+    per_part = 160 if parts <= 1 else 153
+    notes = ""
+    if sent != message:
+        notes += (
+            "\nTexte envoyé (caractères hors alphabet SMS convertis "
+            f"automatiquement) : {sent}"
+        )
+    if billing_length != len(sent.replace("\r\n", "\n").replace("\r", "\n")):
+        notes += f"\nLongueur facturée : {billing_length} positions ({{ }} [ ] | \\ comptent 2)"
     return (
-        f"Encodage : GSM-7 (compatible SMS Vert Pro)\n"
-        f"Caractères tapés : {chars}{ext_note}\n"
+        "Encodage : alphabet SMS (GSM-7)\n"
+        f"Caractères tapés : {chars}{notes}\n"
         f"Parts (SMS) : {parts}\n"
         f"Capacité par part : {per_part} caractères\n\n"
-        f"Coût pour 1 destinataire : {parts} crédit(s). "
-        f"Pour estimer une campagne, multiplier par le nombre de destinataires."
+        f"Coût pour 1 destinataire en France : {parts} crédit(s). "
+        "Pour estimer une campagne, multiplier par le nombre de destinataires."
     )
 
 
