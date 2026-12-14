@@ -58,7 +58,7 @@ def validate_phone(number: str) -> str:
     if not PHONE_PATTERN.match(cleaned):
         raise ValueError(
             f"Numéro invalide : '{number}'. "
-            "Format attendu : 10-15 chiffres sans '+' (ex: 33612345678)"
+            "Format attendu : 10-15 chiffres sans '+' (ex: 33639981234)"
         )
     return cleaned
 
@@ -121,7 +121,7 @@ def send_sms(to: list[str], message: str, sender: str, delay: str = "") -> str:
     """Envoie un SMS à un ou plusieurs destinataires via SMS Vert Pro.
 
     Les numéros doivent être au format international sans le '+'
-    (ex: 33612345678 pour la France). Un SMS fait 160 caractères ; au-delà,
+    (ex: 33639981234 pour la France). Un SMS fait 160 caractères ; au-delà,
     le message part en plusieurs SMS de 153 caractères, chacun facturé
     (count_sms_parts donne le nombre exact). Avant un envoi à plus de 10
     numéros, montrer à l'utilisateur le texte, le nombre de destinataires et
@@ -131,7 +131,7 @@ def send_sms(to: list[str], message: str, sender: str, delay: str = "") -> str:
     si elle manque, mieux vaut l'écrire pour compter juste.
 
     Args:
-        to: Liste des numéros destinataires (ex: ["33612345678"])
+        to: Liste des numéros destinataires (ex: ["33639981234"])
         message: Le contenu du SMS à envoyer
         sender: Nom de l'expéditeur affiché (11 car. max, alphanumérique)
         delay: Envoi différé optionnel, format 'YYYY-MM-DD HH:MM'. Un envoi
@@ -297,7 +297,7 @@ def generate_otp(to: str, sender: str) -> str:
     demander le code reçu à l'utilisateur, puis appeler verify_otp.
 
     Args:
-        to: Numéro du destinataire au format international (ex: '33612345678')
+        to: Numéro du destinataire au format international (ex: '33639981234')
         sender: Nom de l'expéditeur
     """
     try:

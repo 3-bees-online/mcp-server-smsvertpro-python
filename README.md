@@ -86,17 +86,17 @@ Ajoutez la configuration MCP dans les paramètres de votre éditeur en pointant 
 
 Une fois le serveur MCP connecté, demandez simplement à votre agent IA :
 
-- *"Envoie un SMS au 33612345678 pour annoncer notre promo de printemps -20%"*
+- *"Envoie un SMS au 33639981234 pour annoncer notre promo de printemps -20%"*
 - *"Combien de crédits SMS il me reste ?"*
 - *"Vérifie si le SMS de la campagne 12345 a été délivré"*
-- *"Envoie un code OTP au 33698765432 pour confirmer l'inscription"*
+- *"Envoie un code OTP au 33639985678 pour confirmer l'inscription"*
 
 L'agent IA utilisera automatiquement les bons outils avec les bons paramètres.
 
 ## Format des numéros
 
 Les numéros de téléphone doivent être au **format international sans le `+`** :
-- France : `33612345678` (pas `0612345678`, pas `+33612345678`)
+- France : `33639981234` (pas `0639981234`, pas `+33639981234`)
 - Belgique : `32470123456`
 - Suisse : `41791234567`
 
